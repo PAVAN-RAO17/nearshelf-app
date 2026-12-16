@@ -1,8 +1,0 @@
-.env
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-.vercel/
-.DS_Store
-git rm -rf
