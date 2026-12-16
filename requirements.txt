@@ -1,2 +1,0 @@
-# NearShelf uses only Python's standard library on the backend.
-# No third-party packages are required for local use or Vercel deployment.
