@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1" />
+  <title>NearShelf — Kirana &amp; Pharmacy Loss Shield</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <style>
+    body { background: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="text-slate-900 antialiased">
+  <div id="app" class="mx-auto min-h-screen max-w-md bg-slate-50 shadow-xl"></div>
+
+<script>
+const AUTH_KEY = "nearshelf_py_auth_v1";
+const STATE_KEY = "nearshelf_py_state_v1";
+const SCAN_INDEX_KEY = "nearshelf_py_scan_index_v1";
+const NGOS = [
+  ["Robin Hood Army", "Indiranagar Chapter"],
+  ["Feeding India (Zomato)", "Koramangala Hub"],
+  ["Goonj Community Drive", "Jayanagar Center"],
+  ["City Care Pharmacy Trust", "MG Road Clinic"],
+];
+
+let state = null;
+let analysis = { batchMetrics: {}, deals: [], atRiskValue: 0, projectedCostLoss: 0, co2PreventedKg: 0 };
+let activeTab = "pulse";
+let batchFilter = "all";
+let batchQuery = "";
+let selectedNgo = 0;
+let pinInputs = {};
+let pinErrors = {};
+let scanOpen = false;
+let certOpen = false;
+let scanDraft = { name: "", brand: "", batchId: "", qty: 10, mrp: 50, expiryDate: new Date(Date.now() + 3*864e5).toISOString().slice(0,10), category: "Dairy", source: "" };
+let toastMsg = "";
+
+const fmtDate = (iso) => {
+  if (!iso || !iso.includes("-")) return iso || "";
+  const [y, m, d] = iso.split("-");
+  return `${d}/${m}/${y}`;
+};
+const fmtINR = (n) => Number(n || 0).toLocaleString("en-IN");
+
+const logoSVG = (sz = 36) => `
+<svg width="${sz}" height="${sz}" viewBox="0 0 36 36" fill="none" aria-label="NearShelf logo">
+  <rect width="36" height="36" rx="10" fill="#0F172A"/>
+  <rect x="8.5" y="10" width="7" height="13" rx="1.75" fill="#10B981"/>
+  <rect x="18" y="13.5" width="9.5" height="9.5" rx="2" fill="#F59E0B"/>
+  <path d="M7 25.5H29" stroke="#F8FAFC" stroke-width="2.4" stroke-linecap="round"/>
+</svg>`;
+
+function toast(msg) {
+  toastMsg = msg;
+  render();
+  setTimeout(() => { if (toastMsg === msg) { toastMsg = ""; render(); } }, 3000);
+}
+
+async function api(url, body) {
+  const res = await fetch(url, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  return res.json();
+}
+
+async function scanApi(payload = {}) {
+  // Keep demo scan rotation in browser storage because Vercel functions
+  // do not retain in-memory variables between requests.
+  const index = Number(localStorage.getItem(SCAN_INDEX_KEY) || 0);
+  const result = await api("/api/scan", { ...payload, scanIndex: index });
+  localStorage.setItem(SCAN_INDEX_KEY, String(index + 1));
+  return result;
+}
+
+async function syncAnalysis() {
+  if (!state) return;
+  localStorage.setItem(STATE_KEY, JSON.stringify(state));
+  analysis = await api("/api/analyze", state);
+  render();
+}
+
+async function boot() {
+  if (!localStorage.getItem(AUTH_KEY)) { render(); return; }
+  const saved = localStorage.getItem(STATE_KEY);
+  state = saved ? JSON.parse(saved) : await api("/api/seed");
+  await syncAnalysis();
+}
+
+function shareWhatsApp(text, label = "Deal") {
+  navigator.clipboard?.writeText(text).catch(() => {});
+  toast(`${label} copied! Opening WhatsApp...`);
+  window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+}
+
+function renderLogin() {
+  return `
+  <div class="flex min-h-screen flex-col justify-between px-5 py-8">
+    <div class="flex items-center gap-3">${logoSVG(40)}<div><h1 class="text-lg font-extrabold">NearShelf</h1><p class="text-[11px] font-semibold text-emerald-700">Kirana &amp; Pharmacy Loss Shield (Python)</p></div></div>
+    <div class="my-auto rounded-3xl border border-slate-200 bg-white p-6 shadow-sm">
+      <span class="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-bold text-emerald-800"><i data-lucide="shield-check" class="h-3.5 w-3.5"></i> Store Manager Sign In</span>
+      <h2 class="mt-3 text-xl font-extrabold">Welcome back</h2>
+      <p class="mt-1 text-xs text-slate-500">Sign in to monitor near-expiry stock, AI pricing, and NGO pickups.</p>
+      <form id="login-form" class="mt-5 space-y-4">
+        <div><label class="mb-1 block text-xs font-bold text-slate-700">Username</label><input id="u" required placeholder="Enter username" class="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm focus:border-emerald-600 focus:bg-white focus:outline-none"/></div>
+        <div><label class="mb-1 block text-xs font-bold text-slate-700">Password</label><input id="p" type="password" required placeholder="Enter password" class="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm focus:border-emerald-600 focus:bg-white focus:outline-none"/></div>
+        <p id="login-err" class="hidden rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700"></p>
+        <button class="w-full rounded-2xl bg-slate-900 py-3.5 text-sm font-bold text-white hover:bg-slate-800">Sign In to Shelf Pulse</button>
+      </form>
+      <div class="mt-4 rounded-xl bg-slate-50 py-2 text-center text-[11px] text-slate-500">Credentials: <span class="font-mono font-bold text-slate-800">admin123</span> / <span class="font-mono font-bold text-slate-800">123</span></div>
+    </div>
+    <p class="text-center text-[11px] text-slate-400">Powered by Python AI Engine</p>
+  </div>`;
+}
+
+function renderPulse(crit) {
+  const top3 = state.batches.filter(b => b.qty > 0 && (analysis.batchMetrics[b.id]?.daysLeft ?? 99) <= 7)
+    .sort((a, b) => (analysis.batchMetrics[b.id]?.riskScore || 0) - (analysis.batchMetrics[a.id]?.riskScore || 0)).slice(0, 3);
+  return `
+  <div class="space-y-5">
+    <div class="flex items-center justify-between">
+      <div><p class="text-xs font-semibold uppercase tracking-wider text-emerald-700">Daily Shelf Pulse</p><h2 class="text-lg font-bold">${state.shopName}</h2></div>
+      <span class="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-1 text-xs font-semibold text-emerald-800"><i data-lucide="sparkles" class="h-3.5 w-3.5"></i> Python AI</span>
+    </div>
+    <div class="rounded-3xl bg-gradient-to-br from-emerald-600 via-emerald-700 to-teal-800 p-5 text-white shadow-lg">
+      <div class="grid grid-cols-2 gap-4">
+        <div><p class="text-xs text-emerald-100">Money Saved</p><p class="mt-1 text-3xl font-extrabold">₹${fmtINR(state.moneySaved)}</p><p class="mt-1 text-[11px] text-emerald-100">Recovered from near-expiry stock</p></div>
+        <div class="rounded-2xl bg-white/15 p-3"><p class="text-xs text-amber-200">At-Risk Value</p><p class="mt-1 text-xl font-bold">₹${fmtINR(analysis.atRiskValue)}</p><p class="mt-0.5 text-[11px] text-emerald-100">Est. cost loss ₹${fmtINR(analysis.projectedCostLoss)}</p></div>
+      </div>
+      <div class="mt-4 flex items-center justify-between border-t border-white/15 pt-3 text-xs">
+        <span>🔴 ${crit.length} critical batches (&lt;48h) need action</span>
+        <button data-nav="batches" class="font-semibold underline">View all ↗</button>
+      </div>
+    </div>
+    <div class="grid grid-cols-2 gap-3">
+      <button id="quick-bag" ${crit.length ? "" : "disabled"} class="rounded-2xl border border-amber-200 bg-amber-50 p-3.5 text-left disabled:opacity-50">
+        <div class="flex justify-between"><span class="rounded-xl bg-amber-500 p-2 text-white"><i data-lucide="gift" class="h-4 w-4"></i></span><span class="h-fit rounded-full bg-amber-200 px-2 py-0.5 text-[10px] font-bold text-amber-900">1-TAP ₹99</span></div>
+        <p class="mt-2 text-sm font-bold">Mystery Rescue Bag</p><p class="text-[11px] text-slate-600">Bundle &lt;48h items at ₹99</p>
+      </button>
+      <button id="quick-ngo" ${crit.length ? "" : "disabled"} class="rounded-2xl border border-emerald-200 bg-emerald-50 p-3.5 text-left disabled:opacity-50">
+        <div class="flex justify-between"><span class="rounded-xl bg-emerald-600 p-2 text-white"><i data-lucide="heart-handshake" class="h-4 w-4"></i></span><span class="h-fit rounded-full bg-emerald-200 px-2 py-0.5 text-[10px] font-bold text-emerald-900">1-TAP NGO</span></div>
+        <p class="mt-2 text-sm font-bold">Free NGO Donation</p><p class="text-[11px] text-slate-600">Generate 4-digit pickup PIN</p>
+      </button>
+    </div>
+    <div>
+      <div class="mb-3 flex items-center justify-between"><h3 class="text-sm font-bold">Top 3 Urgent Actions</h3><button data-nav="deals" class="text-xs font-semibold text-emerald-700">All Smart Deals →</button></div>
+      <div class="space-y-3">${top3.map((b, i) => {
+        const m = analysis.batchMetrics[b.id];
+        const d = analysis.deals.find(x => x.batchIdRef === b.id);
+        return `<div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+          <div class="flex items-start justify-between gap-2">
+            <div><div class="flex items-center gap-1.5"><span class="inline-flex h-5 w-5 items-center justify-center rounded-full bg-rose-100 text-[11px] font-bold text-rose-700">${i+1}</span><h4 class="text-sm font-bold">${b.name}</h4></div>
+            <p class="mt-1 text-xs text-slate-500">${b.qty} left • MRP ₹${b.mrp} • Exp <strong class="text-slate-700">${fmtDate(b.expiryDate)}</strong> (${m.daysLeft}d left)</p></div>
+            <span class="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold ${m.riskScore >= 80 ? "bg-rose-100 text-rose-700" : "bg-amber-100 text-amber-800"}">Risk ${m.riskScore}%</span>
+          </div>
+          <p class="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">${m.insightReason} (${m.co2AtRiskKg} kg CO₂e at risk)</p>
+          ${d ? `<div class="mt-3 rounded-xl bg-slate-50 p-3">
+            <div class="flex justify-between text-xs"><span class="font-bold text-emerald-700">${d.dealType === "combo" ? "✨ AI Smart Combo" : "🏷️ Dynamic Markdown"}</span><span class="font-bold">₹${d.dealPrice} <span class="font-normal text-slate-400 line-through">₹${d.originalMrp}</span></span></div>
+            <p class="mt-1 text-xs font-semibold">${d.headline}</p>
+            <div class="mt-2.5 flex gap-2"><button data-wa="${d.id}" class="flex-1 rounded-xl bg-[#25D366] py-2 text-xs font-bold text-white">Share on WhatsApp</button><button data-sold="${d.id}" class="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold">Mark 1 Sold</button></div>
+          </div>` : ""}
+        </div>`;
+      }).join("")}</div>
+    </div>
+  </div>`;
+}
+
+function renderBatches() {
+  const active = state.batches.filter(b => b.qty > 0);
+  const tierOf = (b) => { const d = analysis.batchMetrics[b.id]?.daysLeft ?? 7; return d <= 2 ? "critical" : d <= 14 ? "warning" : "fresh"; };
+  const cnt = { all: active.length, critical: active.filter(b => tierOf(b)==="critical").length, warning: active.filter(b => tierOf(b)==="warning").length, fresh: active.filter(b => tierOf(b)==="fresh").length };
+  const list = active.filter(b => (batchFilter==="all" || tierOf(b)===batchFilter) && (!batchQuery || (b.name+b.batchId+b.category).toLowerCase().includes(batchQuery.toLowerCase())))
+    .sort((a,b) => (analysis.batchMetrics[a.id]?.daysLeft||0) - (analysis.batchMetrics[b.id]?.daysLeft||0));
+  const pills = [["all","All"],["critical","🔴 <3 Days"],["warning","🟡 4–14 Days"],["fresh","🟢 Fresh"]];
+  return `
+  <div class="space-y-4">
+    <div><h2 class="text-lg font-bold">Batch Inventory</h2><p class="text-xs text-slate-500">${active.length} active batches • Sorted by earliest expiry</p></div>
+    <input id="search-box" value="${batchQuery}" placeholder="Search product, batch ID, or category..." class="w-full rounded-2xl border border-slate-200 bg-white px-4 py-2.5 text-sm focus:border-emerald-500 focus:outline-none"/>
+    <div class="no-scrollbar flex gap-2 overflow-x-auto pb-1">${pills.map(([id,lbl]) => `<button data-filter="${id}" class="shrink-0 rounded-full px-2.5 py-1.5 text-[11px] font-bold ${batchFilter===id?"bg-slate-900 text-white":"border border-slate-200 bg-white text-slate-700"}">${lbl} (${cnt[id]})</button>`).join("")}</div>
+    <div class="space-y-3">${list.map(b => {
+      const m = analysis.batchMetrics[b.id] || { daysLeft: 7, riskScore: 20 };
+      const t = tierOf(b);
+      const pct = Math.max(6, Math.min(100, Math.round((Math.max(0, m.daysLeft) / Math.max(b.shelfLifeDays||30, m.daysLeft, 1)) * 100)));
+      const bar = t==="critical" ? "bg-rose-500" : t==="warning" ? "bg-amber-500" : "bg-emerald-500";
+      const badge = t==="critical" ? "bg-rose-100 text-rose-700" : t==="warning" ? "bg-amber-100 text-amber-800" : "bg-emerald-100 text-emerald-800";
+      return `<div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+        <div class="flex justify-between gap-2"><div><span class="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-bold uppercase">${b.category}</span> <span class="font-mono text-[11px] text-slate-400">#${b.batchId}</span><h3 class="mt-1 text-sm font-bold">${b.name}</h3></div>
+        <span class="h-fit shrink-0 rounded-full px-2.5 py-1 text-[11px] font-bold ${badge}">${m.daysLeft<=0?"Today":m.daysLeft+" days left"}</span></div>
+        <div class="mt-3 flex justify-between text-[11px] text-slate-500"><span>Exp: <strong class="text-slate-800">${fmtDate(b.expiryDate)}</strong></span><span>Risk ${m.riskScore}/100</span></div>
+        <div class="mt-1 h-2 w-full rounded-full bg-slate-100"><div class="h-full rounded-full ${bar}" style="width:${pct}%"></div></div>
+        <div class="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs">
+          <span>MRP <strong>₹${b.mrp}</strong> • Value <strong>₹${fmtINR(b.qty*b.mrp)}</strong></span>
+          <div class="flex items-center gap-1.5"><button data-adj="${b.id}:-1" class="h-7 w-7 rounded-lg border bg-slate-50 font-bold">-</button><span class="w-6 text-center font-bold">${b.qty}</span><button data-adj="${b.id}:1" class="h-7 w-7 rounded-lg border bg-slate-50 font-bold">+</button></div>
+        </div>
+      </div>`;
+    }).join("")}</div>
+  </div>`;
+}
+
+function renderDeals(crit) {
+  const bags = state.surpriseBags.filter(b => b.status === "active");
+  const claimed = state.surpriseBags.filter(b => b.status === "claimed").length;
+  return `
+  <div class="space-y-5">
+    <div class="flex items-center justify-between"><div><h2 class="text-lg font-bold">Smart Deals &amp; Combos</h2><p class="text-xs text-slate-500">AI pricing for stock expiring in ≤7 days</p></div><span class="rounded-full bg-emerald-100 px-2.5 py-1 text-[11px] font-bold text-emerald-800">${analysis.deals.length} Live</span></div>
+    <div class="rounded-3xl border border-amber-200 bg-amber-50 p-4">
+      <div class="flex items-center justify-between"><div><h3 class="text-sm font-bold">Surprise Rescue Bags (₹99)</h3><p class="text-[11px] text-slate-600">${bags.length} active • ${claimed} claimed</p></div>
+      <button id="create-bag" ${crit.length?"":"disabled"} class="rounded-xl bg-amber-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">+ Bundle ₹99</button></div>
+      <div class="mt-3 space-y-2.5">${bags.map(bag => `<div class="rounded-2xl border border-amber-200 bg-white p-3.5">
+        <div class="flex justify-between"><div><h4 class="text-sm font-bold">${bag.title}</h4><p class="text-[11px] text-slate-500">${fmtDate(bag.createdAt)} • Worth <span class="line-through">₹${bag.originalValue}</span></p></div><span class="h-fit rounded-xl bg-amber-100 px-2.5 py-1 text-sm font-extrabold text-amber-900">₹${bag.price}</span></div>
+        <ul class="mt-2 text-xs text-slate-600">${bag.items.map(i=>`<li>• ${i.qty}× ${i.name} (₹${i.mrp})</li>`).join("")}</ul>
+        <div class="mt-3 flex gap-2"><button data-bag-wa="${bag.id}" class="flex-1 rounded-xl bg-[#25D366] py-2 text-xs font-bold text-white">Share Bag</button><button data-bag-claim="${bag.id}" class="rounded-xl bg-slate-900 px-3 py-2 text-xs font-bold text-white">Mark Claimed</button></div>
+      </div>`).join("")}</div>
+    </div>
+    <div class="space-y-3"><h3 class="text-sm font-bold">AI Recommended Combos &amp; Markdowns</h3>${analysis.deals.map(d => `<div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+      <div class="flex justify-between text-[11px] font-bold"><span class="rounded-full px-2.5 py-0.5 ${d.dealType==="combo"?"bg-emerald-100 text-emerald-800":"bg-sky-100 text-sky-800"}">${d.dealType==="combo"?"Smart Combo":"Flash Offer"} • ${d.discountPct}% OFF</span><span class="text-slate-500">Risk ${d.riskScore}/100</span></div>
+      <h4 class="mt-2 text-sm font-bold">${d.headline}</h4><p class="text-xs text-slate-500">${d.subline}</p>
+      <p class="mt-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600"><strong>AI Analysis:</strong> ${d.aiReason}</p>
+      <div class="mt-3 flex gap-2"><button data-wa="${d.id}" class="flex-1 rounded-xl bg-[#25D366] py-2.5 text-xs font-bold text-white">Share on WhatsApp</button><button data-sold="${d.id}" class="rounded-xl border border-slate-200 px-3.5 py-2.5 text-xs font-bold">+1 Sold</button></div>
+    </div>`).join("")}</div>
+  </div>`;
+}
+
+function renderRescue(crit) {
+  const done = state.donations.filter(d => d.status === "completed");
+  const units = done.reduce((s, d) => s + d.totalUnits, 0);
+  const val = done.reduce((s, d) => s + d.totalValue, 0);
+  return `
+  <div class="space-y-5">
+    <div><h2 class="text-lg font-bold">NGO Bridge &amp; Zero-Waste</h2><p class="text-xs text-slate-500">1-tap donation of &lt;48h stock with 4-digit pickup PIN</p></div>
+    <div class="rounded-3xl bg-gradient-to-br from-teal-700 to-emerald-800 p-4 text-white shadow-md">
+      <div class="flex items-center justify-between"><span class="text-sm font-bold">Store Impact Stats</span><button id="open-cert" class="rounded-xl bg-white px-3 py-1.5 text-xs font-bold text-emerald-900">Impact Certificate</button></div>
+      <div class="mt-4 grid grid-cols-3 gap-2 text-center">
+        <div class="rounded-2xl bg-white/10 p-2.5"><p class="text-lg font-extrabold">${units}</p><p class="text-[10px]">Units Donated</p></div>
+        <div class="rounded-2xl bg-white/10 p-2.5"><p class="text-lg font-extrabold">₹${fmtINR(val)}</p><p class="text-[10px]">NGO Value</p></div>
+        <div class="rounded-2xl bg-white/10 p-2.5"><p class="text-lg font-extrabold">${analysis.co2PreventedKg} kg</p><p class="text-[10px]">CO₂e Prevented</p></div>
+      </div>
+    </div>
+    <div class="rounded-2xl border border-emerald-200 bg-white p-4 shadow-sm">
+      <h3 class="text-sm font-bold">Donate Critical (&lt;48h) Stock</h3>
+      <p class="text-[11px] text-slate-500">${crit.length ? `${crit.reduce((s,b)=>s+b.qty,0)} units across ${crit.length} batches ready` : "No <48h batches available"}</p>
+      <select id="ngo-select" class="mt-3 w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold">${NGOS.map((n,i)=>`<option value="${i}" ${i===selectedNgo?"selected":""}>${n[0]} — ${n[1]}</option>`).join("")}</select>
+      <button id="create-don" ${crit.length?"":"disabled"} class="mt-3 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white disabled:opacity-50">1-Tap List Free NGO Donation</button>
+    </div>
+    <div class="space-y-3"><h3 class="text-sm font-bold">Pickup Queue &amp; History</h3>${state.donations.map(d => `<div class="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm">
+      <div class="flex justify-between"><div><h4 class="text-sm font-bold">${d.ngoName}</h4><p class="text-[11px] text-slate-500">${d.ngoArea} • ${fmtDate(d.createdAt)}</p></div>
+      <span class="h-fit rounded-full px-2.5 py-1 text-[11px] font-bold ${d.status==="completed"?"bg-emerald-100 text-emerald-800":"bg-amber-100 text-amber-800"}">${d.status==="completed"?"Verified":"Awaiting Pickup"}</span></div>
+      <ul class="mt-2 rounded-xl bg-slate-50 p-2.5 text-xs text-slate-700">${d.items.map(i=>`<li>• ${i.qty}× ${i.name} (₹${i.mrp*i.qty})</li>`).join("")}</ul>
+      ${d.status==="pending_pickup" ? `<div class="mt-3 space-y-2 border-t pt-3"><div class="flex items-center justify-between text-xs"><span class="font-semibold text-slate-600">Volunteer Pickup PIN:</span><span class="rounded-lg bg-slate-900 px-2.5 py-1 font-mono font-extrabold tracking-widest text-white">${d.pickupPin}</span></div>
+      <div class="flex gap-2"><input data-pin-in="${d.id}" maxlength="4" value="${pinInputs[d.id]||""}" placeholder="Enter 4-digit PIN" class="flex-1 rounded-xl border px-3 py-2 font-mono text-xs font-bold tracking-widest"/><button data-pin-btn="${d.id}" class="rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-bold text-white">Verify Pickup</button></div>
+      ${pinErrors[d.id]?`<p class="text-[11px] font-semibold text-rose-600">${pinErrors[d.id]}</p>`:""}</div>` : `<p class="mt-2 text-xs text-slate-500">${d.totalUnits} units rescued (₹${d.totalValue}) • Handover ${fmtDate(d.completedAt||d.createdAt)}</p>`}
+    </div>`).join("")}</div>
+  </div>`;
+}
+
+function renderModals() {
+  let html = "";
+  if (scanOpen) {
+    html += `<div class="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/50 sm:items-center"><div class="w-full max-w-md rounded-t-3xl bg-white p-5 sm:rounded-3xl">
+      <div class="flex justify-between"><div><h3 class="text-base font-bold">AI &ldquo;Shelf-Sweep&rdquo; Scan</h3><p class="text-[11px] text-slate-500">Python Gemini Flash OCR / Demo AI</p></div><button id="close-scan" class="h-8 w-8 rounded-full bg-slate-100 font-bold">✕</button></div>
+      <input id="cam-file" type="file" accept="image/*" capture="environment" class="hidden"/>
+      <div class="mt-4 grid grid-cols-2 gap-2.5"><button id="cam-btn" class="rounded-2xl bg-emerald-600 py-3 text-xs font-bold text-white">Rear Camera</button><button id="demo-scan" class="rounded-2xl border border-emerald-200 bg-emerald-50 py-3 text-xs font-bold text-emerald-800">Demo AI Scan</button></div>
+      ${scanDraft.source ? `<div class="mt-3 flex justify-between rounded-xl bg-emerald-50 px-3 py-2 text-[11px] font-semibold text-emerald-800"><span>Extracted via ${scanDraft.source==="gemini"?"Gemini Flash AI":"Real-World Label AI"}</span><span>Exp: ${fmtDate(scanDraft.expiryDate)}</span></div>` : ""}
+      <form id="scan-form" class="mt-4 space-y-3">
+        <input id="s-name" required placeholder="Product Name & Pack Size" value="${scanDraft.name}" class="w-full rounded-xl border px-3 py-2 text-xs"/>
+        <div class="grid grid-cols-2 gap-2"><input id="s-batch" placeholder="Batch ID" value="${scanDraft.batchId}" class="rounded-xl border px-3 py-2 font-mono text-xs"/><select id="s-cat" class="rounded-xl border px-3 py-2 text-xs">${["Dairy","Bakery","Pharmacy","Fresh","Snacks","Staples"].map(c=>`<option ${scanDraft.category===c?"selected":""}>${c}</option>`).join("")}</select></div>
+        <div class="grid grid-cols-3 gap-2"><input id="s-qty" type="number" min="1" value="${scanDraft.qty}" class="rounded-xl border px-3 py-2 text-xs"/><input id="s-mrp" type="number" min="1" value="${scanDraft.mrp}" class="rounded-xl border px-3 py-2 text-xs"/><input id="s-exp" type="date" value="${scanDraft.expiryDate}" class="rounded-xl border px-2 py-2 text-xs"/></div>
+        <button class="w-full rounded-2xl bg-slate-900 py-3 text-xs font-bold text-white">Save Batch to NearShelf</button>
+      </form>
+    </div></div>`;
+  }
+  if (certOpen) {
+    const done = state.donations.filter(d => d.status === "completed");
+    const units = done.reduce((s, d) => s + d.totalUnits, 0);
+    const val = done.reduce((s, d) => s + d.totalValue, 0);
+    html += `<div class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4"><div class="w-full max-w-sm overflow-hidden rounded-3xl bg-white shadow-2xl">
+      <div class="relative bg-gradient-to-br from-emerald-700 to-teal-900 p-5 text-center text-white"><button id="close-cert" class="absolute right-3 top-3 h-8 w-8 rounded-full bg-white/15">✕</button><p class="text-[10px] font-bold uppercase tracking-widest text-emerald-200">NearShelf Verified Pledge</p><h3 class="mt-1 text-lg font-extrabold">Zero-Waste Impact Certificate</h3></div>
+      <div class="p-5 text-center"><p class="text-xs text-slate-500">Proudly Awarded To</p><p class="text-base font-extrabold">${state.shopName}</p>
+        <div class="mt-4 grid grid-cols-2 gap-2.5 text-left text-xs">
+          <div class="rounded-2xl bg-emerald-50 p-3"><p class="text-emerald-700">NGO Units Rescued</p><p class="text-lg font-extrabold">${units} packs</p></div>
+          <div class="rounded-2xl bg-emerald-50 p-3"><p class="text-emerald-700">Donation Value</p><p class="text-lg font-extrabold">₹${fmtINR(val)}</p></div>
+          <div class="rounded-2xl bg-amber-50 p-3"><p class="text-amber-800">Loss Prevented</p><p class="text-lg font-extrabold">₹${fmtINR(state.moneySaved)}</p></div>
+          <div class="rounded-2xl bg-teal-50 p-3"><p class="text-teal-800">CO₂e Avoided</p><p class="text-lg font-extrabold">${analysis.co2PreventedKg} kg</p></div>
+        </div>
+        <button id="share-cert" class="mt-4 w-full rounded-xl bg-[#25D366] py-2.5 text-xs font-bold text-white">Share Certificate on WhatsApp</button>
+      </div>
+    </div></div>`;
+  }
+  return html;
+}
+
+function render() {
+  const root = document.getElementById("app");
+  if (!localStorage.getItem(AUTH_KEY)) { root.innerHTML = renderLogin(); bindEvents(); lucide.createIcons(); return; }
+  if (!state) return;
+  const crit = state.batches.filter(b => b.qty > 0 && (analysis.batchMetrics[b.id]?.daysLeft ?? 99) <= 2);
+  const body = activeTab==="pulse" ? renderPulse(crit) : activeTab==="batches" ? renderBatches() : activeTab==="deals" ? renderDeals(crit) : renderRescue(crit);
+  root.innerHTML = `
+    <header class="sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/95 px-4 py-3 backdrop-blur">
+      <div class="flex items-center gap-2.5">${logoSVG(36)}<div><h1 class="text-base font-extrabold">NearShelf</h1><p class="text-[10px] font-semibold text-emerald-700">Kirana &amp; Pharmacy Loss Shield</p></div></div>
+      <div class="flex items-center gap-1.5">
+        <a href="/nearshelf-python.zip" download="nearshelf-python.zip" class="rounded-xl border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-800">ZIP</a>
+        <button id="reset-btn" title="Reset" class="rounded-xl border px-2 py-1.5 text-[11px] font-semibold text-slate-600">↻</button>
+        <button id="logout-btn" title="Sign Out" class="rounded-xl border px-2 py-1.5 text-[11px] font-semibold text-slate-600">⏻</button>
+      </div>
+    </header>
+    ${toastMsg ? `<div class="fixed left-1/2 top-16 z-50 w-[90%] max-w-sm -translate-x-1/2 rounded-2xl bg-slate-900 px-4 py-2.5 text-center text-xs font-semibold text-white shadow-lg">${toastMsg}</div>` : ""}
+    <main class="px-4 pb-24 pt-4">${body}</main>
+    <nav class="fixed bottom-0 left-1/2 z-40 grid w-full max-w-md -translate-x-1/2 grid-cols-5 items-end border-t border-slate-200 bg-white/95 px-2 pb-2 pt-1.5">
+      ${[["pulse","Pulse","activity"],["batches","Batches","boxes"]].map(([id,l,ic])=>`<button data-nav="${id}" class="flex flex-col items-center gap-0.5 py-1 text-[10px] font-bold ${activeTab===id?"text-emerald-700":"text-slate-400"}"><i data-lucide="${ic}" class="h-5 w-5"></i><span>${l}</span></button>`).join("")}
+      <div class="flex flex-col items-center"><button id="open-scan" class="-mt-7 flex h-14 w-14 items-center justify-center rounded-full border-4 border-slate-50 bg-gradient-to-br from-emerald-500 to-teal-700 text-2xl font-bold text-white shadow-lg">+</button><span class="mt-0.5 text-[10px] font-bold text-emerald-700">Scan</span></div>
+      ${[["deals","Smart Deals","tag"],["rescue","Rescue/NGO","heart-handshake"]].map(([id,l,ic])=>`<button data-nav="${id}" class="flex flex-col items-center gap-0.5 py-1 text-[10px] font-bold ${activeTab===id?"text-emerald-700":"text-slate-400"}"><i data-lucide="${ic}" class="h-5 w-5"></i><span>${l}</span></button>`).join("")}
+    </nav>
+    ${renderModals()}`;
+  bindEvents();
+  lucide.createIcons();
+}
+
+function bindEvents() {
+  const lf = document.getElementById("login-form");
+  if (lf) lf.onsubmit = async (e) => {
+    e.preventDefault();
+    const res = await api("/api/login", { username: document.getElementById("u").value, password: document.getElementById("p").value });
+    if (!res.ok) { const er = document.getElementById("login-err"); er.textContent = "Invalid credentials. Use admin123 / 123."; er.classList.remove("hidden"); return; }
+    localStorage.setItem(AUTH_KEY, "admin123");
+    await boot();
+  };
+  document.querySelectorAll("[data-nav]").forEach(b => b.onclick = () => { activeTab = b.dataset.nav; render(); });
+  document.querySelectorAll("[data-filter]").forEach(b => b.onclick = () => { batchFilter = b.dataset.filter; render(); });
+  const sb = document.getElementById("search-box"); if (sb) sb.oninput = (e) => { batchQuery = e.target.value; render(); };
+  document.querySelectorAll("[data-adj]").forEach(b => b.onclick = () => {
+    const [id, d] = b.dataset.adj.split(":");
+    state.batches = state.batches.map(x => x.id === id ? { ...x, qty: Math.max(0, x.qty + Number(d)) } : x);
+    syncAnalysis();
+  });
+  document.querySelectorAll("[data-wa]").forEach(b => b.onclick = () => { const d = analysis.deals.find(x => x.id === b.dataset.wa); if (d) shareWhatsApp(d.whatsappMessage, "WhatsApp deal"); });
+  document.querySelectorAll("[data-sold]").forEach(b => b.onclick = () => {
+    const d = analysis.deals.find(x => x.id === b.dataset.sold);
+    const t = d && state.batches.find(x => x.id === d.batchIdRef);
+    if (t && t.qty > 0) { t.qty--; state.moneySaved += Math.max(10, Math.round(t.mrp * (1 - d.discountPct / 100))); toast("Sale recorded! Added to Money Saved."); syncAnalysis(); }
+  });
+  const mkBag = () => {
+    const crit = state.batches.filter(b => b.qty > 0 && (analysis.batchMetrics[b.id]?.daysLeft ?? 99) <= 2).slice(0, 3);
+    if (!crit.length) return;
+    const items = crit.map(b => { const q = Math.min(2, b.qty); b.qty -= q; return { name: b.name, qty: q, mrp: b.mrp }; });
+    const orig = items.reduce((s, i) => s + i.qty * i.mrp, 0);
+    state.surpriseBags.unshift({ id: "bag-" + Date.now(), title: `Mystery Rescue Bag #${state.surpriseBags.length + 101}`, price: 99, originalValue: orig, items, createdAt: new Date().toISOString().slice(0,10), status: "active" });
+    activeTab = "deals"; toast(`Created ₹99 Mystery Bag (worth ₹${orig})!`); syncAnalysis();
+  };
+  const mkNgo = () => {
+    const crit = state.batches.filter(b => b.qty > 0 && (analysis.batchMetrics[b.id]?.daysLeft ?? 99) <= 2).slice(0, 4);
+    if (!crit.length) return;
+    const [ngoName, ngoArea] = NGOS[selectedNgo];
+    const items = crit.map(b => { const q = Math.max(1, Math.min(4, b.qty)); b.qty -= q; return { name: b.name, qty: q, mrp: b.mrp, w: b.unitWeightGrams||400, c: b.co2PerKg||2 }; });
+    const pin = String(Math.floor(1000 + Math.random() * 9000));
+    state.donations.unshift({ id: "don-" + Date.now(), ngoName, ngoArea, items: items.map(({name,qty,mrp})=>({name,qty,mrp})), totalUnits: items.reduce((s,i)=>s+i.qty,0), totalValue: items.reduce((s,i)=>s+i.qty*i.mrp,0), totalCo2Kg: Number(items.reduce((s,i)=>s+(i.w*i.qty/1000)*i.c,0).toFixed(1)), pickupPin: pin, createdAt: new Date().toISOString().slice(0,10), status: "pending_pickup" });
+    activeTab = "rescue"; toast(`Listed for ${ngoName}! PIN: ${pin}`); syncAnalysis();
+  };
+  if (document.getElementById("quick-bag")) document.getElementById("quick-bag").onclick = mkBag;
+  if (document.getElementById("create-bag")) document.getElementById("create-bag").onclick = mkBag;
+  if (document.getElementById("quick-ngo")) document.getElementById("quick-ngo").onclick = mkNgo;
+  if (document.getElementById("create-don")) document.getElementById("create-don").onclick = mkNgo;
+  if (document.getElementById("ngo-select")) document.getElementById("ngo-select").onchange = (e) => { selectedNgo = Number(e.target.value); };
+  document.querySelectorAll("[data-bag-claim]").forEach(b => b.onclick = () => { const bag = state.surpriseBags.find(x=>x.id===b.dataset.bagClaim); if (bag && bag.status==="active") { bag.status="claimed"; state.moneySaved += bag.price; toast("Surprise Bag claimed! +₹99 saved."); syncAnalysis(); } });
+  document.querySelectorAll("[data-bag-wa]").forEach(b => b.onclick = () => { const bag = state.surpriseBags.find(x=>x.id===b.dataset.bagWa); if (bag) shareWhatsApp(`🎁 *${state.shopName} — Mystery Rescue Bag!*\nGrab *${bag.title}* for *₹${bag.price}* (worth ₹${bag.originalValue})!`, "Surprise Bag"); });
+  document.querySelectorAll("[data-pin-in]").forEach(i => i.oninput = (e) => { pinInputs[i.dataset.pinIn] = e.target.value.replace(/\D/g,"").slice(0,4); });
+  document.querySelectorAll("[data-pin-btn]").forEach(b => b.onclick = () => {
+    const d = state.donations.find(x => x.id === b.dataset.pinBtn);
+    if (!d) return;
+    if ((pinInputs[d.id]||"") !== d.pickupPin) { pinErrors[d.id] = `Invalid PIN. Expected ${d.pickupPin}.`; render(); return; }
+    delete pinErrors[d.id]; d.status = "completed"; d.completedAt = new Date().toISOString().slice(0,10); state.moneySaved += Math.round(d.totalValue * 0.5);
+    toast(`NGO pickup verified for ${d.ngoName}!`); syncAnalysis();
+  });
+  if (document.getElementById("reset-btn")) document.getElementById("reset-btn").onclick = async () => { state = await api("/api/seed"); toast("Reset to 12 Indian kirana/pharmacy batches."); syncAnalysis(); };
+  if (document.getElementById("logout-btn")) document.getElementById("logout-btn").onclick = () => { localStorage.removeItem(AUTH_KEY); render(); };
+  if (document.getElementById("open-scan")) document.getElementById("open-scan").onclick = () => { scanOpen = true; render(); };
+  if (document.getElementById("close-scan")) document.getElementById("close-scan").onclick = () => { scanOpen = false; render(); };
+  if (document.getElementById("open-cert")) document.getElementById("open-cert").onclick = () => { certOpen = true; render(); };
+  if (document.getElementById("close-cert")) document.getElementById("close-cert").onclick = () => { certOpen = false; render(); };
+  if (document.getElementById("share-cert")) document.getElementById("share-cert").onclick = () => shareWhatsApp(`🏅 *Zero-Waste Impact Certificate — NearShelf*\n🏪 *${state.shopName}*\n💰 Saved: *₹${fmtINR(state.moneySaved)}* | 🌿 *${analysis.co2PreventedKg} kg CO₂e* avoided`, "Impact Certificate");
+  if (document.getElementById("demo-scan")) document.getElementById("demo-scan").onclick = async () => { scanDraft = await scanApi(); render(); };
+  if (document.getElementById("cam-btn")) document.getElementById("cam-btn").onclick = () => document.getElementById("cam-file").click();
+  if (document.getElementById("cam-file")) document.getElementById("cam-file").onchange = (e) => {
+    const f = e.target.files?.[0]; if (!f) return;
+    const r = new FileReader(); r.onload = async () => { scanDraft = await scanApi({ imageBase64: String(r.result).split(",")[1], mimeType: f.type }); render(); }; r.readAsDataURL(f);
+  };
+  if (document.getElementById("scan-form")) document.getElementById("scan-form").onsubmit = (e) => {
+    e.preventDefault();
+    const mrp = Number(document.getElementById("s-mrp").value) || 50;
+    state.batches.unshift({ id: "batch-" + Date.now(), name: document.getElementById("s-name").value, brand: scanDraft.brand || "Store", batchId: document.getElementById("s-batch").value || "BAT-1001", category: document.getElementById("s-cat").value, qty: Number(document.getElementById("s-qty").value) || 1, mrp, costPrice: Math.round(mrp*0.85), unitWeightGrams: 400, co2PerKg: 2.0, expiryDate: document.getElementById("s-exp").value, dailyVelocity: 2, shelfLifeDays: 14 });
+    scanOpen = false; activeTab = "batches"; toast("Batch added to NearShelf!"); syncAnalysis();
+  };
+}
+boot();
+</script>
+</body>
+</html>
